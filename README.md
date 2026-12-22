@@ -121,6 +121,15 @@ DO is **not** a certified safety system.
 - Replace the joint limits, link lengths, zero offsets and sign conventions in `MODELS` and `DOEmbodimentAdapter` with your robot's values. The defaults are generic and not a calibrated UR5 or Kuka model.
 - Monocular depth assumes a 15 cm face width, so it is approximate. A face in a photo or on a screen also counts.
 - With `GROQ_API_KEY` set, your goal text and target coordinates are sent to Groq. Camera images are not.
+### Visual Simulator (3-Robot Live Preview)
+
+No external libraries (`pygame` or `matplotlib`) are required—`visualizer.py` uses Python's built-in `tkinter` UI to render the humanoid, 6-DoF arm, and rover in real time via UDP (`127.0.0.1:9090`).
+
+1. Open a terminal and start the visual simulator:
+   ```bash
+   python visualizer.py 
+   
+   python do_engine.py --live --assume-home --simulate-target --goal "dance"
 
 ## Before production use
 
