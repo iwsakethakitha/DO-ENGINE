@@ -1,6 +1,14 @@
-# DO Engine
+# DO Engine — Universal Robotics Control Brain
 
-A pure-Python, single-file, cross-embodiment robot control engine. Type a goal, and DO turns it into limited motor commands for a humanoid, a 6-DoF arm and a differential-drive rover.
+A pure-Python, cross-embodiment Vision-Language-Action (VLA) control engine. DO enables robotics manufacturers and warehouse operators to control **6-DoF robotic arms, mobile rovers, and humanoids** using natural language and monocular 3D vision through a single unified SDK.
+
+## The Problem & Market Opportunity
+Over 2,300+ companies worldwide manufacture robot hardware (arms, AMRs, humanoids), yet most lack the AI software team to build a universal, safe control brain. Currently, warehouses must program each robot type separately. **DO acts as the "Android for Robotics"**—providing a hardware-agnostic brain with built-in industrial safety (CRC-16 Serial, UDP Watchdog TTL, Software E-Stop).
+
+## Business Model (Open-Core)
+- **DO Core SDK (Apache-2.0 Open-Source):** Free for developers and hardware manufacturers to integrate and test (`from do_engine import DOEngine`).
+- **DO Enterprise Cloud (Commercial SaaS):** Monthly per-robot subscription for warehouse fleet orchestration, LiDAR/depth obstacle avoidance, and multi-robot swarm learning.
+
 
 ```
 camera -> DOVisionPerception -> DOCognitiveVLA -> DOEmbodimentAdapter -> DOHardwareTransport
@@ -116,4 +124,4 @@ DO is **not** a certified safety system.
 
 ## Before production use
 
-Test against your simulator or a bench rig, add encoder feedback in the loop, and authenticate or isolate the UDP network. Python is not real-time, so keep servo loops on the robot controller. Add a license file before publishing.
+Test against your simulator or a bench rig, add encoder feedback in the loop, and authenticate or isolate the UDP network. Python is not real-time, so keep servo loops on the robot controller.
