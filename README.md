@@ -25,6 +25,11 @@ OpenCV 5 moved the Haar face detector out of the main package. With it, DO falls
 python do_engine.py --goal "wave hello"                  # dry-run, sends nothing
 python do_engine.py --simulate-target --goal "follow me" # no camera needed
 python do_engine.py --offline --duration 10              # never call the network
+### 3-Robot Live Visual Demo (`visualizer.py`)
+Run the warehouse pick-and-place and obstacle avoidance demo with zero external dependencies:
+1. Terminal 1: `python visualizer.py`
+2. Terminal 2: `python do_engine.py --demo`
+
 ```
 
 While it runs, type a goal and press Enter. `estop`, `reset` and `quit` are also commands. Use a terminal at least 80×22.
@@ -111,7 +116,7 @@ DO is **not** a certified safety system.
 - Fit a hardware E-stop. The `estop` command is software only.
 - Firmware **must** stop the motors when no valid packet arrives within `ttl_ms`, and must enforce its own position, velocity and torque limits.
 - The humanoid motions have **no balance feedback**. Run them only on a supported or tethered robot.
-- - **Real-Time Obstacle Avoidance (`DOObstacleGuard`):** Dynamically detects obstacles within `0.60m`, steering rovers/humanoids around hazards or clamping arm velocity safely.
+- Real-Time Obstacle Avoidance (`DOObstacleGuard`):** Dynamically detects obstacles within `0.60m`, steering rovers/humanoids around hazards or clamping arm velocity safely.
 
 - Replace the joint limits, link lengths, zero offsets and sign conventions in `MODELS` and `DOEmbodimentAdapter` with your robot's values. The defaults are generic and not a calibrated UR5 or Kuka model.
 - Monocular depth assumes a 15 cm face width, so it is approximate. A face in a photo or on a screen also counts.
