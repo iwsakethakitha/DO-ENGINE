@@ -67,56 +67,29 @@ def point(x, y, length, angle):
 # ============================================================
 
 class UDPReceiver:
-
     def __init__(self, host, port):
-        self.socket = socket.socket(
-            socket.AF_INET,
-            socket.SOCK_DGRAM
-        )
-
+        self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.socket.setblocking(False)
-
         self.socket.bind((host, port))
-
-        self.last_packet = None
-        self.seq = 0
         self.received = 0
         self.errors = 0
 
     def receive(self):
-
-        latest = None
-
-        while True:
+        """Newest packet of EACH robot: the engine sends one datagram per robot."""
+        latest = {}
+        for _ in range(500):    # bounded so a flood cannot freeze the window
             try:
-                data, address = self.socket.recvfrom(65535)
-
-                packet = json.loads(
-                    data.decode("utf-8")
-                )
-
-                if not isinstance(packet, dict):
-                    self.errors += 1
-                    continue
-
-                latest = packet
+                data, _address = self.socket.recvfrom(65535)
+                packet = json.loads(data.decode("utf-8"))
+                latest[str(packet["robot"])] = packet
                 self.received += 1
-
             except BlockingIOError:
                 break
-
-            except (ValueError, UnicodeDecodeError):
+            except (ValueError, KeyError, TypeError):
                 self.errors += 1
-                continue
-
             except OSError:
                 self.errors += 1
                 break
-
-        if latest is not None:
-            self.last_packet = latest
-            self.seq = latest.get("seq", self.received)
-
         return latest
 
     def close(self):
@@ -129,145 +102,36 @@ class UDPReceiver:
 # ============================================================
 
 class MotorState:
-
-    HUMANOID_NAMES = [
-        "l_shoulder_pitch",
-        "r_shoulder_pitch",
-        "l_shoulder_roll",
-        "r_shoulder_roll",
-        "l_elbow",
-        "r_elbow",
-        "l_hip_pitch",
-        "r_hip_pitch",
-        "l_knee",
-        "r_knee",
-        "l_ankle_pitch",
-        "r_ankle_pitch"
-    ]
-
-    ARM_NAMES = [
-        "shoulder_pan",
-        "shoulder_lift",
-        "elbow",
-        "wrist"
-    ]
+    """Latest joint angles, wheel speeds and scene data from DO 2.x packets."""
 
     def __init__(self):
-
         self.values = {}
-
+        self.scenes = {}
         self.seq = 0
-        self.status = "WAITING"
         self.estop = False
-
         self.left_wheel = 0.0
         self.right_wheel = 0.0
 
-        self.unit = "rad"
-
-    def flatten(self, data):
-
-        result = {}
-
-        if not isinstance(data, dict):
-            return result
-
-        def walk(obj):
-
-            if not isinstance(obj, dict):
-                return
-
-            for key, value in obj.items():
-
-                if isinstance(value, dict):
-                    walk(value)
-
-                elif isinstance(value, (int, float)):
-                    result[str(key)] = value
-
-        walk(data)
-
-        return result
-
     def update(self, packet):
-
-        if not packet:
-            return
-
         self.seq = packet.get("seq", self.seq)
+        self.estop = bool(packet.get("estop", False))
+        for motor in packet.get("motors", []):
+            if not isinstance(motor, dict):
+                continue
+            name = motor.get("joint")
+            if name in ("left_wheel", "right_wheel"):
+                setattr(self, name, number(motor.get("velocity_rad_s")))
+            elif name:
+                self.values[name] = number(motor.get("angle_rad"))
+        scene = packet.get("scene")
+        if isinstance(scene, dict):
+            self.scenes[packet.get("robot")] = scene
 
-        self.unit = packet.get(
-            "angle_unit",
-            packet.get("units", "rad")
-        )
+    def flags(self, robot):
+        return self.scenes.get(robot, {}).get("flags", [])
 
-        self.estop = bool(
-            packet.get(
-                "estop",
-                packet.get("e_stop", False)
-            )
-        )
-
-        self.status = str(
-            packet.get(
-                "status",
-                packet.get("robot_status", "ACTIVE")
-            )
-        ).upper()
-
-        data = {}
-
-        # Collect possible packet layouts.
-
-        for key in (
-            "motors",
-            "joints",
-            "angles",
-            "motor_state",
-            "joint_states",
-            "state"
-        ):
-
-            nested = packet.get(key)
-
-            if isinstance(nested, dict):
-                data.update(self.flatten(nested))
-
-        data.update(self.flatten(packet))
-
-        # Extract humanoid and robotic arm angles.
-
-        for name in self.HUMANOID_NAMES + self.ARM_NAMES:
-
-            if name in data:
-                self.values[name] = angle_radians(
-                    data[name],
-                    self.unit
-                )
-
-        # Rover wheel velocities.
-
-        if "left_wheel" in data:
-            self.left_wheel = number(
-                data["left_wheel"]
-            )
-
-        if "right_wheel" in data:
-            self.right_wheel = number(
-                data["right_wheel"]
-            )
-
-        # Alternative wheel naming.
-
-        if "left_wheel_velocity" in data:
-            self.left_wheel = number(
-                data["left_wheel_velocity"]
-            )
-
-        if "right_wheel_velocity" in data:
-            self.right_wheel = number(
-                data["right_wheel_velocity"]
-            )
+    def alerts(self):
+        return sorted({f for s in self.scenes.values() for f in s.get("flags", [])})
 
 
 # ============================================================
@@ -530,8 +394,12 @@ class HumanoidCanvas(RobotCanvas):
             self.joint(kx, ky, 6*s, ORANGE)
             self.joint(ax, ay, 5*s, GREEN)
 
+        flags = self.state.flags("humanoid")
+        if flags:
+            self.create_text(cx, h - 100 * s, text="\n".join(flags),
+                             fill=RED if "OBSTACLE_AVOIDANCE_ACTIVE" in flags else GREEN,
+                             font=("Consolas", 10, "bold"))
         # Ground.
-
         self.create_line(
             cx-135*s,
             h-75*s,
@@ -554,159 +422,84 @@ class HumanoidCanvas(RobotCanvas):
 # ============================================================
 
 class ArmCanvas(RobotCanvas):
+    """3/4 view of the arm in metres, using the engine's planar kinematics."""
+    UPPER, FORE, SHOULDER, TOOL, BOX = 0.425, 0.392, 0.089, 0.10, 0.09
+    HOME = {"shoulder_pan": 0.0, "shoulder_lift": -1.57, "elbow": 1.57,
+            "wrist_1": -1.57}
 
     def __init__(self, parent, state):
-
-        super().__init__(
-            parent,
-            "02 / ROBOTIC ARM",
-            "6-DOF MULTI-LINK KINEMATICS"
-        )
-
+        super().__init__(parent, "02 / ROBOTIC ARM", "6-DOF WAREHOUSE PICK AND PLACE")
         self.state = state
 
     def draw(self):
-
         self.draw_header()
+        w, h = self.winfo_width(), self.winfo_height()
+        scale = max(60.0, min(w / 1.35, (h - 190) / 0.95))
+        cx, ground = w * 0.45, h - 125
 
-        w = self.winfo_width()
-        h = self.winfo_height()
+        def screen(x, y, z):
+            return (cx + scale * (0.3 * x - y), ground - scale * (z + 0.35 * x))
 
-        cx = w/2
-        ground = h*0.77
+        scene = self.state.scenes.get("arm_6dof", {})
+        q = {n: self.state.values.get(n, v) for n, v in self.HOME.items()}
+        pan = q["shoulder_pan"]
+        upper = -q["shoulder_lift"]
+        fore = upper - q["elbow"]
+        tool = -(q["shoulder_lift"] + q["elbow"] + q["wrist_1"])
+        tool = -abs(tool)       # wrist_1 keeps the gripper pointing down
 
-        scale = min(w/400, h/500, 1.0)
+        def at(radius, z):
+            return screen(radius * math.cos(pan), radius * math.sin(pan), z)
 
-        # Ground.
+        r1 = self.UPPER * math.cos(upper)
+        z1 = self.SHOULDER + self.UPPER * math.sin(upper)
+        r2 = r1 + self.FORE * math.cos(fore)
+        z2 = z1 + self.FORE * math.sin(fore)
+        r3 = r2 + self.TOOL * math.cos(tool)
+        z3 = z2 + self.TOOL * math.sin(tool)
 
-        self.create_line(
-            25, ground,
-            w-25, ground,
-            fill=BORDER,
-            width=2
-        )
+        # Floor markers for the pick and drop zones.
+        for key, label, color in (("pick", "PICK", GREEN), ("place", "DROP ZONE", ORANGE)):
+            if key in scene:
+                x, y, _ = scene[key]
+                u, v = screen(x, y, 0.0)
+                self.create_oval(u - 32, v - 12, u + 32, v + 12, outline=color,
+                                 dash=(5, 3), width=2)
+                self.create_text(u, v + 24, text=label, fill=color,
+                                 font=("Segoe UI", 8, "bold"))
 
-        # Base.
+        points = [screen(0, 0, 0), at(0, self.SHOULDER), at(r1, z1), at(r2, z2), at(r3, z3)]
+        bu, bv = points[0]
+        self.create_oval(bu - 36, bv - 12, bu + 36, bv + 12, fill="#25364D",
+                         outline=CYAN, width=2)
+        for i, (color, width) in enumerate(((MUTED, 18), (BLUE, 15), (CYAN, 11), (GREEN, 7))):
+            self.line(*points[i], *points[i + 1], color, width)
+        for p, radius, color in zip(points[1:4], (11, 9, 7), (PURPLE, ORANGE, ORANGE)):
+            self.joint(*p, radius, color)
 
-        self.create_oval(
-            cx-43*scale,
-            ground-18*scale,
-            cx+43*scale,
-            ground+12*scale,
-            fill="#25364D",
-            outline=CYAN,
-            width=2
-        )
+        holding = scene.get("gripper") == "closed"
+        tu, tv = points[-1]
+        if "box" in scene:      # the box rides the gripper while it is closed
+            if holding:
+                u, v = tu, tv + scale * self.BOX / 2
+            else:
+                x, y, z = scene["box"]
+                u, v = screen(x, y, z - self.BOX / 2)
+            half = scale * self.BOX / 2
+            self.create_rectangle(u - half, v - half, u + half, v + half,
+                                  fill=GREEN, outline=TEXT, width=2)
+        gap = 7 if holding else 14
+        for side in (-1, 1):
+            self.line(tu + side * gap, tv - 8, tu + side * gap, tv + 10, TEXT, 4)
 
-        pan = self.state.values.get(
-            "shoulder_pan", 0
-        )
-
-        lift = self.state.values.get(
-            "shoulder_lift", 0
-        )
-
-        elbow = self.state.values.get(
-            "elbow", 0
-        )
-
-        wrist = self.state.values.get(
-            "wrist", 0
-        )
-
-        # Projection: pan gives a 2.5D perspective shift.
-
-        pan_x = math.sin(pan)*35*scale
-
-        bx = cx + pan_x
-        by = ground - 17*scale
-
-        angle1 = -math.pi/2 + lift
-
-        x1, y1 = point(
-            bx, by,
-            112*scale,
-            angle1
-        )
-
-        angle2 = angle1 + elbow
-
-        x2, y2 = point(
-            x1, y1,
-            95*scale,
-            angle2
-        )
-
-        angle3 = angle2 + wrist
-
-        x3, y3 = point(
-            x2, y2,
-            65*scale,
-            angle3
-        )
-
-        # Arm links.
-
-        self.line(bx, by, x1, y1, BLUE, 17*scale)
-        self.line(x1, y1, x2, y2, CYAN, 13*scale)
-        self.line(x2, y2, x3, y3, GREEN, 9*scale)
-
-        # Joint details.
-
-        self.joint(bx, by, 12*scale, PURPLE)
-        self.joint(x1, y1, 10*scale, ORANGE)
-        self.joint(x2, y2, 9*scale, ORANGE)
-        self.joint(x3, y3, 7*scale, GREEN)
-
-        # End effector.
-
-        claw_angle = angle3
-
-        for sign in (-1, 1):
-
-            ex, ey = point(
-                x3, y3,
-                22*scale,
-                claw_angle + sign*0.45
-            )
-
-            self.line(
-                x3, y3,
-                ex, ey,
-                TEXT,
-                4*scale
-            )
-
-        # Labels.
-
-        labels = [
-            ("PAN", pan),
-            ("LIFT", lift),
-            ("ELBOW", elbow),
-            ("WRIST", wrist)
-        ]
-
-        y = h-65
-
-        for i, (name, value) in enumerate(labels):
-
-            x = 30 + i*85
-
-            self.create_text(
-                x, y,
-                text=name,
-                fill=MUTED,
-                anchor="w",
-                font=("Segoe UI", 8)
-            )
-
-            self.create_text(
-                x, y+17,
-                text=f"{math.degrees(value):.1f}°",
-                fill=CYAN,
-                anchor="w",
-                font=("Consolas", 9, "bold")
-            )
+        held = bool(self.state.flags("arm_6dof"))
+        self.create_text(20, h - 65, anchor="w", font=("Consolas", 10, "bold"),
+                         fill=RED if held else CYAN,
+                         text="HOLD: OBSTACLE IN RANGE" if held
+                         else f"STAGE: {scene.get('stage') or '-'}")
+        self.create_text(20, h - 40, anchor="w", font=("Consolas", 9), fill=MUTED,
+                         text=f"GRIPPER: {scene.get('gripper', '-').upper()}   "
+                              f"PAN {math.degrees(pan):+.0f}°")
 
 
 # ============================================================
@@ -715,178 +508,85 @@ class ArmCanvas(RobotCanvas):
 # ============================================================
 
 class RoverCanvas(RobotCanvas):
+    """Top-down world view drawn from the engine's pose and obstacle data."""
 
     def __init__(self, parent, state):
-
-        super().__init__(
-            parent,
-            "03 / WHEELED ROVER",
-            "DIFFERENTIAL DRIVE / TOP-DOWN"
-        )
-
+        super().__init__(parent, "03 / WHEELED ROVER", "TOP-DOWN / OBSTACLE AVOIDANCE")
         self.state = state
-
-        self.x = 0.0
-        self.y = 0.0
-        self.heading = 0.0
-
-        self.last_left = 0.0
-        self.last_right = 0.0
+        self.trail = []
 
     def draw(self):
-
         self.draw_header()
+        w, h = self.winfo_width(), self.winfo_height()
+        scene = self.state.scenes.get("wheeled_rover", {})
+        x, y, heading = scene.get("pose", [0.0, 0.0, 0.0])
+        scale = max(40.0, min((h - 210) / 3.3, w / 2.6))
 
-        w = self.winfo_width()
-        h = self.winfo_height()
+        def screen(wx, wy):         # forward is up, left is left
+            return (w / 2 - wy * scale, h - 110 - wx * scale)
 
-        cx = w/2
-        cy = h/2 + 30
+        for i in range(-6, 7):
+            u = w / 2 + i * 0.5 * scale
+            self.create_line(u, 73, u, h - 80, fill="#1A293B")
+        for i in range(0, 9):
+            v = screen(i * 0.5, 0)[1]
+            if v > 73:
+                self.create_line(0, v, w, v, fill="#1A293B")
 
-        # Grid.
+        if "box_xy" in scene:
+            u, v = screen(*scene["box_xy"])
+            ring = 0.45 * scale
+            self.create_oval(u - ring, v - ring, u + ring, v + ring,
+                             outline=GREEN, dash=(3, 5))
+            self.create_rectangle(u - 14, v - 14, u + 14, v + 14, fill=GREEN,
+                                  outline=TEXT, width=2)
+            self.create_text(u, v - 24, text="TARGET BOX", fill=GREEN,
+                             font=("Segoe UI", 8, "bold"))
 
-        grid = 35
+        # A jump back to the origin means the demo restarted.
+        if self.trail and math.hypot(x - self.trail[-1][0], y - self.trail[-1][1]) > 0.5:
+            self.trail = []
+        if not self.trail or math.hypot(x - self.trail[-1][0], y - self.trail[-1][1]) > 0.02:
+            self.trail = (self.trail + [(x, y)])[-400:]
+        if len(self.trail) > 1:
+            self.create_line(*[c for p in self.trail for c in screen(*p)],
+                             fill=BLUE, width=2)
 
-        for x in range(0, w, grid):
+        active = "OBSTACLE_AVOIDANCE_ACTIVE" in self.state.flags("wheeled_rover")
+        for ox, oy, radius in scene.get("obstacles", []):
+            u, v = screen(ox, oy)
+            size = radius * scale
+            self.create_oval(u - size, v - size, u + size, v + size,
+                             fill=RED if active else ORANGE, outline=TEXT, width=2)
 
-            self.create_line(
-                x, 73, x, h,
-                fill="#1A293B"
-            )
+        px, py = screen(x, y)
+        ring = 0.60 * scale
+        self.create_oval(px - ring, py - ring, px + ring, py + ring,
+                         outline=RED if active else BORDER, dash=(4, 4))
 
-        for y in range(73, h, grid):
+        def body(forward, left):
+            return screen(x + forward * math.cos(heading) - left * math.sin(heading),
+                          y + forward * math.sin(heading) + left * math.cos(heading))
 
-            self.create_line(
-                0, y, w, y,
-                fill="#1A293B"
-            )
+        corners = [body(a, b) for a, b in
+                   ((-0.2, -0.17), (0.2, -0.17), (0.2, 0.17), (-0.2, 0.17))]
+        self.create_polygon([c for p in corners for c in p], fill="#1C3853",
+                            outline=CYAN, width=3)
+        for side in (-0.21, 0.21):
+            self.line(*body(-0.12, side), *body(0.12, side), MUTED, 6)
+        self.create_line(px, py, *body(0.24, 0), fill=GREEN, width=4, arrow=tk.LAST)
 
-        # Simulated rover position.
-
-        px = cx + self.x
-        py = cy + self.y
-
-        # Keep rover inside canvas.
-
-        px = clamp(px, 45, w-45)
-        py = clamp(py, 105, h-55)
-
-        size = 32
-
-        # Rotation.
-
-        angle = self.heading
-
-        def rotate(dx, dy):
-
-            return (
-                px + dx*math.cos(angle) - dy*math.sin(angle),
-                py + dx*math.sin(angle) + dy*math.cos(angle)
-            )
-
-        corners = [
-            rotate(-size, -size*0.65),
-            rotate(size, -size*0.65),
-            rotate(size, size*0.65),
-            rotate(-size, size*0.65)
-        ]
-
-        flat = []
-
-        for x, y in corners:
-            flat.extend([x, y])
-
-        # Rover body.
-
-        self.create_polygon(
-            flat,
-            fill="#1C3853",
-            outline=CYAN,
-            width=3
-        )
-
-        # Wheels.
-
-        for side in (-1, 1):
-
-            for offset in (-18, 18):
-
-                wx, wy = rotate(
-                    offset,
-                    side*size*0.65
-                )
-
-                self.create_oval(
-                    wx-9, wy-5,
-                    wx+9, wy+5,
-                    fill="#080D17",
-                    outline=MUTED,
-                    width=2
-                )
-
-        # Direction indicator.
-
-        front_x, front_y = rotate(25, 0)
-
-        self.create_line(
-            px, py,
-            front_x, front_y,
-            fill=GREEN,
-            width=5,
-            arrow=tk.LAST
-        )
-
-        # Heading and velocity.
-
-        self.create_text(
-            20, h-65,
-            text=f"HEADING: {math.degrees(angle)%360:.1f}°",
-            fill=CYAN,
-            anchor="w",
-            font=("Consolas", 10)
-        )
-
-        self.create_text(
-            20, h-43,
-            text=f"L: {self.last_left:.2f}  R: {self.last_right:.2f}",
-            fill=MUTED,
-            anchor="w",
-            font=("Consolas", 9)
-        )
-
-    def integrate(self, dt):
-
-        left = self.state.left_wheel
-        right = self.state.right_wheel
-
-        self.last_left = left
-        self.last_right = right
-
-        # Differential drive.
-        #
-        # These are normalized visualization units.
-        # The visualizer does not control the physical rover.
-
-        linear = (left + right)*0.5
-        angular = (right - left)*0.8
-
-        speed_scale = 55
-
-        self.heading += angular*dt
-
-        self.x += (
-            math.cos(self.heading)
-            * linear
-            * speed_scale
-            * dt
-        )
-
-        self.y += (
-            math.sin(self.heading)
-            * linear
-            * speed_scale
-            * dt
-        )
+        if active:
+            status, color = "OBSTACLE_AVOIDANCE_ACTIVE", RED
+        elif "LOAD_TRANSFER_READY" in self.state.flags("wheeled_rover"):
+            status, color = "LOAD_TRANSFER_READY", GREEN
+        else:
+            status, color = "PATH CLEAR", CYAN
+        self.create_text(20, h - 65, text=status, fill=color, anchor="w",
+                         font=("Consolas", 10, "bold"))
+        self.create_text(20, h - 40, anchor="w", font=("Consolas", 9), fill=MUTED,
+                         text=f"HEADING {math.degrees(heading):+.0f}°   "
+                              f"L {self.state.left_wheel:.1f}  R {self.state.right_wheel:.1f} rad/s")
 
 
 # ============================================================
@@ -1001,11 +701,7 @@ class DOVisualizer:
             "0"
         )
 
-        self.robot_label = self.make_status(
-            status,
-            "ROBOT",
-            "WAITING"
-        )
+        self.safety_label = self.make_status(status, "SAFETY", "WAITING")
 
         self.packet_label = self.make_status(
             status,
@@ -1041,7 +737,7 @@ class DOVisualizer:
 
         # Robot panels.
 
-        panels = tk.Frame(
+        self.panels = panels = tk.Frame(
             self.root,
             bg=BG
         )
@@ -1118,8 +814,7 @@ class DOVisualizer:
         tk.Label(
             footer,
             text=(
-                "RUN: py do_engine.py --live "
-                "--assume-home --simulate-target"
+                "RUN: py do_engine.py --demo"
             ),
             bg=PANEL_ALT,
             fg=GREEN,
@@ -1214,107 +909,38 @@ class DOVisualizer:
     # --------------------------------------------------------
 
     def update_loop(self):
-
         if not self.running:
             return
-
         try:
-
-            packet = None
-
+            packets = self.receiver.receive() if self.receiver else {}
+            for packet in packets.values():
+                try:
+                    self.state.update(packet)
+                except (ValueError, TypeError, AttributeError):
+                    self.receiver.errors += 1
+            self.packet_age = 0 if packets else self.packet_age + 1
             if self.receiver:
-
-                packet = self.receiver.receive()
-
-            if packet is not None:
-
-                self.state.update(packet)
-
-                self.connected = True
-
-                self.packet_age = 0
-
+                live = self.receiver.received and self.packet_age <= 60
                 self.connection_label.config(
-                    text="● LIVE DATA",
-                    fg=GREEN
-                )
-
-            else:
-
-                self.packet_age += 1
-
-                if self.packet_age > 60:
-
-                    self.connected = False
-
-                    self.connection_label.config(
-                        text="● WAITING FOR DATA",
-                        fg=ORANGE
-                    )
-
-            # Update status.
-
-            self.seq_label.config(
-                text=str(self.state.seq)
-            )
-
-            self.robot_label.config(
-                text=self.state.status
-            )
-
-            self.packet_label.config(
-                text=str(
-                    self.receiver.received
-                    if self.receiver else 0
-                )
-            )
-
-            self.error_label.config(
-                text=str(
-                    self.receiver.errors
-                    if self.receiver else 0
-                )
-            )
-
-            # E-stop warning.
-
+                    text="● LIVE DATA" if live else "● WAITING FOR DATA",
+                    fg=GREEN if live else ORANGE)
+                self.packet_label.config(text=str(self.receiver.received))
+                self.error_label.config(text=str(self.receiver.errors))
+            self.seq_label.config(text=str(self.state.seq))
+            alerts = self.state.alerts()
+            self.safety_label.config(
+                text="  ".join(alerts) or ("CLEAR" if self.state.scenes else "WAITING"),
+                fg=RED if "OBSTACLE_AVOIDANCE_ACTIVE" in alerts else GREEN)
             if self.state.estop:
-
                 if not self.estop_frame.winfo_ismapped():
-
-                    self.estop_frame.pack(
-                        fill="x",
-                        padx=20,
-                        pady=5,
-                        before=self.root.winfo_children()[2]
-                    )
-
-            else:
-
-                if self.estop_frame.winfo_ismapped():
-                    self.estop_frame.pack_forget()
-
-            # Rover simulation timestep.
-
-            self.rover.integrate(0.016)
-
-            # Render.
-
-            self.humanoid.draw()
-            self.arm.draw()
-            self.rover.draw()
-
-        except (tk.TclError, ValueError, TypeError) as error:
-
-            print(
-                "Visualizer update error:",
-                error
-            )
-
-        self.root.after(
-            16,
-            self.update_loop
-        )
+                    self.estop_frame.pack(fill="x", padx=20, pady=5, before=self.panels)
+            elif self.estop_frame.winfo_ismapped():
+                self.estop_frame.pack_forget()
+            for canvas in (self.humanoid, self.arm, self.rover):
+                canvas.draw()
+        except (tk.TclError, ValueError, TypeError, KeyError) as error:
+            print("Visualizer update error:", error)
+        self.root.after(33, self.update_loop)
 
     # --------------------------------------------------------
     # CLEAN SHUTDOWN

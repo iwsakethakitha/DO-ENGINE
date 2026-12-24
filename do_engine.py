@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""DO: a cross-embodiment language-and-vision robot control engine.
+"""DO 2.0 (Warehouse & Safety Edition): cross-embodiment robot control engine.
 
     from do_engine import DOEngine
     with DOEngine() as engine:                  # dry-run: nothing is transmitted
@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import math
 import os
 import re
@@ -28,18 +29,22 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections import deque
 from dataclasses import asdict, dataclass, field, replace
 from typing import Dict, List, Optional, Sequence, Tuple
 
-__version__ = "1.0.0"
+__version__ = "2.0.0"
 __all__ = [
     "DOEngine", "DOVisionPerception", "DOCognitiveVLA", "DOEmbodimentAdapter",
-    "DOHardwareTransport", "Perception", "Action", "MotorCommand", "SKILLS",
+    "DOHardwareTransport", "DOObstacleGuard", "Perception", "Action", "MotorCommand", "SKILLS",
 ]
 
 SKILLS = ("walk", "walk_back", "wave", "dance", "jump", "reach", "follow",
-          "balance", "stop")
+          "balance", "pick_and_place", "stop")
 ROBOTS = ("humanoid", "arm_6dof", "wheeled_rover")
+AVOIDING = "OBSTACLE_AVOIDANCE_ACTIVE"
+LOAD_READY = "LOAD_TRANSFER_READY"
+_LOG = logging.getLogger("do_engine")
 
 
 def _clamp(value: float, low: float, high: float) -> float:
@@ -80,11 +85,14 @@ class Action:
         skill = str(data.get("skill", "stop")).strip().lower()
         if skill not in SKILLS:
             skill = "stop"
+        duration = _clamp(_finite(data.get("duration_s"), 5.0), 0.5, 30.0)
+        if skill == "pick_and_place":
+            duration = max(duration, 20.0)  # a full cycle needs time
         return Action(
             skill=skill,
             speed=_clamp(_finite(data.get("speed"), 0.5), 0.1, 1.0),
             amplitude=_clamp(_finite(data.get("amplitude"), 0.5), 0.1, 1.0),
-            duration_s=_clamp(_finite(data.get("duration_s"), 5.0), 0.5, 30.0),
+            duration_s=duration,
             reasoning=" ".join(str(data.get("reasoning", "")).split())[:160],
             source=source,
         )
@@ -265,6 +273,8 @@ class DOCognitiveVLA:
         r"\b(stop|halt|freeze|abort|e-?stop|don['’]?t|do not|never|cancel|"
         r"stay still|wait)\b", re.I)
     PATTERNS = (
+        ("pick_and_place", r"\b(pick(\s+\w+){0,3}?\s+(and|&)\s+place|"
+                           r"pick[- ]?up|pick_and_place|palleti[sz]e)\b"),
         ("walk_back", r"\b((walk|go|move|step|drive)\s+back(wards?)?|backwards?|"
                       r"reverse|retreat|back up)\b"),
         ("follow", r"\b(follow|track|chase|come (to|here|with))\b"),
@@ -302,7 +312,7 @@ class DOCognitiveVLA:
         seconds = re.search(r"(\d+(?:\.\d+)?)\s*(s|sec|secs|seconds?)\b",
                             goal, re.I)
         duration = float(seconds.group(1)) if seconds else (
-            15.0 if skill == "follow" else 5.0)
+            {"follow": 15.0, "pick_and_place": 30.0}.get(skill, 5.0))
         reason = (f"Keyword match: {skill}." if skill != "stop"
                   else "Goal not understood; holding still.")
         return Action.validated(
@@ -357,6 +367,94 @@ class DOCognitiveVLA:
         except Exception as exc:
             self.last_error = f"Groq {type(exc).__name__}"
         return self.plan_offline(goal)
+
+
+# ---------------------------------------------------------------------------
+# Safety layer
+# ---------------------------------------------------------------------------
+Circle = Tuple[float, float, float]     # x, y, radius (metres)
+
+
+class DOObstacleGuard:
+    """Obstacle bookkeeping for the avoidance layer. NOT a certified safety device.
+
+    Two kinds of input:
+      * update(robot, circles): live detections from YOUR depth sensor or
+        lidar, in that robot's frame. Call at 2 Hz or faster. Once a robot has
+        been fed, a stale or invalid feed counts as blocked.
+      * add_static() / simulate: simulated obstacles in the world frame.
+    The webcam pipeline adds only faces with a size-based depth estimate (see
+    person_near). It cannot see boxes, shelves, forklifts or a turned-away person.
+    """
+    RANGE_M = 0.60
+    STALE_S = 0.5
+    HALF_WIDTH_M = 0.30          # robot half width plus margin
+
+    def __init__(self, simulate: bool = False) -> None:
+        self.simulate = simulate
+        self._static: List[Circle] = []
+        self._feeds: Dict[str, Tuple[float, Optional[List[Circle]]]] = {}
+        self._start = time.monotonic()
+
+    def restart(self) -> None:
+        self._start = time.monotonic()
+
+    @staticmethod
+    def _circle(values: Sequence[float]) -> Circle:
+        x, y, r = (float(v) for v in values)
+        if not (math.isfinite(x) and math.isfinite(y) and 0 <= r < math.inf):
+            raise ValueError("obstacle needs finite x, y and radius >= 0")
+        return (x, y, r)
+
+    def add_static(self, x: float, y: float, radius: float = 0.15) -> None:
+        self._static.append(self._circle((x, y, radius)))
+
+    def update(self, robot: str, circles: Sequence[Sequence[float]]) -> None:
+        try:
+            clean: Optional[List[Circle]] = [self._circle(c) for c in circles]
+        except (TypeError, ValueError):
+            clean = None        # bad data: fail safe
+        self._feeds[robot] = (time.monotonic(), clean)
+
+    def world(self) -> List[Circle]:
+        circles = list(self._static)
+        if self.simulate:       # crosses the rover's lane from side to side
+            t = time.monotonic() - self._start
+            circles.append((1.4, round(0.7 * math.cos(0.45 * t), 3), 0.18))
+        return circles
+
+    def observe(self, robot: str, pose: Sequence[float]) -> Tuple[List[Circle], bool]:
+        """Return (obstacles in the robot frame, sensor_fault)."""
+        px, py, heading = pose
+        c, s = math.cos(heading), math.sin(heading)
+        seen = [(c * (x - px) + s * (y - py), -s * (x - px) + c * (y - py), r)
+                for x, y, r in self.world()]
+        fault = False
+        if robot in self._feeds:
+            stamp, circles = self._feeds[robot]
+            fault = circles is None or time.monotonic() - stamp > self.STALE_S
+            seen += circles or []
+        return seen, fault
+
+    def world_view(self, robot: str, pose: Sequence[float]) -> List[List[float]]:
+        """Everything this robot knows about, in world coordinates (for display)."""
+        px, py, heading = pose
+        c, s = math.cos(heading), math.sin(heading)
+        return [[round(px + c * x - s * y, 3), round(py + s * x + c * y, 3), r]
+                for x, y, r in self.observe(robot, pose)[0]]
+
+    def near(self, circle: Circle) -> bool:
+        return math.hypot(circle[0], circle[1]) - circle[2] <= self.RANGE_M
+
+    def blocker(self, seen: Sequence[Circle], direction: float = 1.0) -> Optional[Circle]:
+        """Nearest obstacle in range that lies in the travel corridor."""
+        hits = [o for o in seen if self.near(o) and o[0] * direction > 0
+                and abs(o[1]) < o[2] + self.HALF_WIDTH_M]
+        return min(hits, key=lambda o: math.hypot(o[0], o[1]) - o[2], default=None)
+
+    def person_near(self, p: Perception) -> bool:
+        return (p.detected and p.depth_reliable
+                and math.hypot(p.target[0], p.target[1]) <= self.RANGE_M)
 
 
 # ---------------------------------------------------------------------------
@@ -423,6 +521,18 @@ class DOEmbodimentAdapter:
     SHOULDER_HEIGHT_M = 0.089
     STANDOFF_M = 0.45           # arm never targets closer than this to a person
     FOLLOW_DISTANCE_M = 1.0
+    TOOL_LENGTH_M = 0.10        # wrist to gripper tip, tool pointing down
+    CLEARANCE_M = 0.18          # hover height above pick and place points
+    LOAD_STANDOFF_M = 0.45      # mobile robots stop this far from the box centre
+    HUMANOID_SPEED_M_S = 0.25   # assumed walking speed at speed=1.0
+    # (stage, point, height offset, gripper on arrival, dwell seconds)
+    CYCLE = (("1/4 approach", "pick", CLEARANCE_M, "open", 0.0),
+             ("2/4 lower+grasp", "pick", 0.0, "closed", 0.6),
+             ("3/4 lift", "pick", CLEARANCE_M, "closed", 0.0),
+             ("4/4 place", "place", CLEARANCE_M, "closed", 0.0),
+             ("4/4 place", "place", 0.0, "open", 0.6),
+             ("4/4 place", "place", CLEARANCE_M, "open", 0.0),
+             ("return home", "home", 0.0, "open", 0.0))
 
     def __init__(self, robots: Sequence[str] = ROBOTS) -> None:
         unknown = set(robots) - set(MODELS)
@@ -431,12 +541,208 @@ class DOEmbodimentAdapter:
         self.robots = tuple(robots)
         self.angles: Dict[str, List[float]] = {}
         self.velocities: Dict[str, List[float]] = {}
+        # Box coordinates are configured, never taken from the camera: the
+        # pick IK has no standoff and must not be aimed at a detected face.
+        self.set_workcell()
         self.reset()
 
     def reset(self) -> None:
         for robot in self.robots:
             self.angles[robot] = [j.home for j in MODELS[robot]]
             self.velocities[robot] = [0.0] * len(MODELS[robot])
+        self.gripper = "open"
+        self.reset_scene()
+
+    def reset_scene(self) -> None:
+        """Put mobile robots back at the origin and the box back at pick.
+
+        This changes bookkeeping only. It is meant for simulation and for
+        re-zeroing after you physically reset the cell.
+        """
+        self.pose = {r: [0.0, 0.0, 0.0] for r in self.robots}   # x, y, heading
+        self.gripper = "open"
+        self.box = self.pick_point
+        self.new_task()
+
+    def new_task(self) -> None:
+        self.stage_index = 0 if self.gripper == "open" else 2  # never drop a held box
+        if self.gripper == "open":
+            self.box = self.pick_point
+        self.stage = ""
+        self._move = None               # (start angles, elapsed, duration)
+        self._dwell = 0.0
+        self._arrived = set()
+        self._avoid: Dict[str, float] = {}      # robot -> turn direction
+        self.flags = {r: [] for r in self.robots}
+        self.yaw_offset = {r: 0.0 for r in self.robots}
+
+    def set_pose(self, robot: str, x: float, y: float, heading: float) -> None:
+        """Feed measured odometry. Without it, pose is dead-reckoned and drifts."""
+        values = [float(x), float(y), float(heading)]
+        if not all(map(math.isfinite, values)):
+            raise ValueError("pose must be finite")
+        self.pose[robot] = values
+
+    def set_workcell(self, pick=(0.45, 0.32, 0.10), place=(0.45, -0.32, 0.10),
+                     box_xy=(2.8, 0.0)) -> None:
+        """pick/place: arm frame (x, y, z). box_xy: mobile robots' world frame."""
+        for point in (pick, place):
+            for lift in (0.0, self.CLEARANCE_M):
+                if self.point_ik((point[0], point[1], point[2] + lift)) is None:
+                    raise ValueError(f"arm cannot reach {tuple(point)} (+{lift} m)")
+        self.pick_point, self.place_point = tuple(pick), tuple(place)
+        self.box_xy = (float(box_xy[0]), float(box_xy[1]))
+        self.box = self.pick_point
+
+    def point_ik(self, point: Sequence[float]) -> Optional[List[float]]:
+        """Planar IK that puts a downward tool tip on point, or None."""
+        x, y, z = point
+        radius = math.hypot(x, y)
+        height = z + self.TOOL_LENGTH_M - self.SHOULDER_HEIGHT_M
+        l1, l2 = self.UPPER_ARM_M, self.FOREARM_M
+        cos_elbow = (radius ** 2 + height ** 2 - l1 ** 2 - l2 ** 2) / (2 * l1 * l2)
+        if not (radius >= 0.2 and -0.94 <= cos_elbow <= 0.98):
+            return None
+        elbow = math.acos(cos_elbow)
+        lift = -(math.atan2(height, radius) + math.atan2(
+            l2 * math.sin(elbow), l1 + l2 * math.cos(elbow)))
+        q = [math.atan2(y, x), lift, elbow, -math.pi / 2 - lift - elbow,
+             -math.pi / 2, 0.0]
+        ok = all(j.lower <= v <= j.upper for j, v in zip(MODELS["arm_6dof"], q))
+        return q if ok else None
+
+    def _pick_cycle(self, speed: float, dt: float) -> List[float]:
+        """Next arm angles. Progress is frozen whenever this is not called."""
+        current = self.angles["arm_6dof"]
+        if self.stage_index >= len(self.CYCLE):
+            self.stage = "complete"
+            return list(current)
+        label, where, lift, gripper, dwell = self.CYCLE[self.stage_index]
+        self.stage = label
+        if where == "home":
+            goal = list(ARM_HOME)
+        else:
+            x, y, z = self.pick_point if where == "pick" else self.place_point
+            goal = self.point_ik((x, y, z + lift))
+        if self._move is None:
+            # Smoothstep peaks at 1.5x the mean speed: size time to stay legal.
+            scale = 0.3 + 0.7 * speed
+            seconds = max([0.4] + [1.6 * abs(g - q) / (j.max_velocity * scale)
+                                   for g, q, j in zip(goal, current, MODELS["arm_6dof"])])
+            self._move = (list(current), 0.0, seconds)
+        start, elapsed, seconds = self._move
+        elapsed += dt
+        self._move = (start, elapsed, seconds)
+        u = min(1.0, elapsed / seconds)
+        ease = u * u * (3 - 2 * u)
+        q = [a + (b - a) * ease for a, b in zip(start, goal)]
+        if u >= 1.0 and max(abs(g - c) for g, c in zip(goal, current)) < 0.02:
+            if gripper != self.gripper:
+                self.gripper = gripper
+                if gripper == "open":
+                    self.box = self.place_point
+                self._dwell = 0.0
+            self._dwell += dt
+            if self._dwell >= dwell:
+                self.stage_index += 1
+                self._move, self._dwell = None, 0.0
+        return q
+
+    def _box_bearing(self, robot: str) -> Tuple[float, float]:
+        x, y, heading = self.pose[robot]
+        dx, dy = self.box_xy[0] - x, self.box_xy[1] - y
+        angle = math.atan2(dy, dx) - heading
+        return math.hypot(dx, dy), math.atan2(math.sin(angle), math.cos(angle))
+
+    def _at_box(self, robot: str) -> bool:
+        if self._box_bearing(robot)[0] <= self.LOAD_STANDOFF_M + 0.02:
+            self._arrived.add(robot)        # latched, so no jitter at the edge
+        return robot in self._arrived
+
+    def _rover_guarded(self, a: Action, p: Perception, t: float,
+                       guard: Optional[DOObstacleGuard]) -> Tuple[float, float, bool]:
+        """Return (left, right, hard_stop) wheel targets."""
+        robot = "wheeled_rover"
+        radius, half = self.WHEEL_RADIUS_M, self.TRACK_WIDTH_M / 2
+        if a.skill == "pick_and_place":
+            v = yaw = 0.0
+            if self._at_box(robot):
+                self.flags[robot].append(LOAD_READY)
+            else:
+                distance, bearing = self._box_bearing(robot)
+                yaw = _clamp(1.8 * bearing, -1.5, 1.5)
+                if abs(bearing) < 0.8:
+                    v = min(0.6 * a.speed,
+                            0.8 * (distance - self.LOAD_STANDOFF_M) + 0.03)
+        else:
+            left, right = self._rover_wheels(a, p, t)
+            v, yaw = (left + right) * radius / 2, (right - left) * radius / (2 * half)
+        hard = False
+        if guard and a.skill in ("walk", "walk_back", "follow", "reach",
+                                 "pick_and_place"):
+            seen, fault = guard.observe(robot, self.pose[robot])
+            direction = -1.0 if a.skill == "walk_back" else 1.0
+            # "moving" means the skill still wants to travel somewhere.
+            moving = abs(v) > 1e-3 or (a.skill == "pick_and_place"
+                                       and robot not in self._arrived)
+            blocker = guard.blocker(seen, direction) if moving else None
+            if fault or guard.person_near(p):
+                v, yaw, hard = 0.0, 0.0, True
+                self.flags[robot].append(AVOIDING)
+            elif blocker and direction < 0:     # never steer blind in reverse
+                v, yaw, hard = 0.0, 0.0, True
+                self.flags[robot].append(AVOIDING)
+            elif blocker:
+                side = self._avoid.setdefault(robot, -1.0 if blocker[1] > 0 else 1.0)
+                clearance = math.hypot(blocker[0], blocker[1]) - blocker[2]
+                hard = clearance < 0.25
+                v, yaw = (0.0 if hard else 0.12), 1.3 * side
+                self.flags[robot].append(AVOIDING)
+            elif (robot in self._avoid and moving
+                  and any(guard.near(o) and o[0] > 0 for o in seen)):
+                v, yaw = 0.6 * a.speed, 0.0     # drive past before turning back
+                self.flags[robot].append(AVOIDING)
+            else:
+                self._avoid.pop(robot, None)
+                if a.skill == "walk":           # return to the original heading
+                    yaw = _clamp(-1.5 * self.pose[robot][2], -1.0, 1.0)
+        self.yaw_offset[robot] = self._avoid.get(robot, 0.0) * 1.3
+        return (v - yaw * half) / radius, (v + yaw * half) / radius, hard
+
+    def _humanoid_guarded(self, a: Action, p: Perception, t: float,
+                          guard: Optional[DOObstacleGuard]) -> Tuple[Dict[str, float], float]:
+        """Return (joint targets, estimated forward speed in m/s).
+
+        This model has no hip-yaw joint and no balance loop, so it cannot turn.
+        When blocked it stops in a crouch and only SUGGESTS a yaw offset.
+        """
+        robot = "humanoid"
+        gait, direction = a.skill, 0.0
+        if a.skill == "pick_and_place":
+            gait = "balance"
+            if self._at_box(robot):
+                self.flags[robot].append(LOAD_READY)
+            elif abs(self._box_bearing(robot)[1]) < 0.35:
+                gait, direction = "walk", 1.0
+        elif a.skill in ("walk", "walk_back"):
+            direction = 1.0 if a.skill == "walk" else -1.0
+        elif a.skill == "follow":
+            x, y, _ = p.target
+            if (p.detected and p.depth_reliable and abs(y) < 0.4 * x
+                    and x > self.FOLLOW_DISTANCE_M):
+                direction = 1.0
+        self.yaw_offset[robot] = 0.0
+        if guard:
+            seen, fault = guard.observe(robot, self.pose[robot])
+            blocker = (guard.blocker(seen, direction or 1.0)
+                       if direction or a.skill == "reach" else None)
+            if fault or blocker or guard.person_near(p):
+                self.flags[robot].append(AVOIDING)
+                if blocker:
+                    self.yaw_offset[robot] = -0.6 if blocker[1] > 0 else 0.6
+                gait, direction = "balance", 0.0
+        targets = self._humanoid_targets(replace(a, skill=gait), p, t)
+        return targets, direction * self.HUMANOID_SPEED_M_S * a.speed
 
     def sync_state(self, robot: str, angles: Sequence[float]) -> None:
         """Load measured encoder angles BEFORE commanding real hardware."""
@@ -550,21 +856,35 @@ class DOEmbodimentAdapter:
         return ((v - half) / self.WHEEL_RADIUS_M, (v + half) / self.WHEEL_RADIUS_M)
 
     def step(self, action: Action, perception: Perception, t: float,
-             dt: float) -> Dict[str, List[MotorCommand]]:
+             dt: float, guard: Optional[DOObstacleGuard] = None
+             ) -> Dict[str, List[MotorCommand]]:
         dt = _clamp(dt, 0.001, 0.1)
         output: Dict[str, List[MotorCommand]] = {}
         for robot in self.robots:
             joints = MODELS[robot]
             wheels = robot == "wheeled_rover"
+            self.flags[robot] = []
+            hold, hard, walk_speed = action.skill == "stop", False, 0.0
+            wanted: Sequence[float] = self.angles[robot]
             if wheels:
-                wanted: Sequence[float] = self._rover_wheels(action, perception, t)
-            elif action.skill == "stop":
-                wanted = self.angles[robot]  # hold position
-            else:
-                generator = (self._humanoid_targets if robot == "humanoid"
-                             else self._arm_targets)
-                table = generator(action, perception, t)
+                left, right, hard = self._rover_guarded(action, perception, t, guard)
+                wanted = (left, right)
+            elif hold:
+                pass
+            elif robot == "humanoid":
+                table, walk_speed = self._humanoid_guarded(action, perception, t, guard)
                 wanted = [table[j.name] for j in joints]
+            else:       # arm: any obstacle inside range freezes it, in any direction
+                seen, fault = guard.observe(robot, self.pose[robot]) if guard else ([], False)
+                if guard and (fault or guard.person_near(perception)
+                              or any(guard.near(o) for o in seen)):
+                    self.flags[robot].append(AVOIDING)
+                    hold, self._move = True, None   # replan smoothly on resume
+                elif action.skill == "pick_and_place":
+                    wanted = self._pick_cycle(action.speed, dt)
+                else:
+                    table = self._arm_targets(action, perception, t)
+                    wanted = [table[j.name] for j in joints]
             commands = []
             for i, joint in enumerate(joints):
                 old_q, old_v = self.angles[robot][i], self.velocities[robot][i]
@@ -572,8 +892,10 @@ class DOEmbodimentAdapter:
                     limit = self.WHEEL_ACCEL * dt
                     target = _clamp(wanted[i], -joint.max_velocity, joint.max_velocity)
                     velocity = old_v + _clamp(target - old_v, -limit, limit)
+                    if hard and target * old_v >= 0 and abs(target) < abs(old_v):
+                        velocity = target       # obstacle close: skip the ramp
                     angle = old_q + velocity * dt
-                elif action.skill == "stop":
+                elif hold:
                     angle, velocity = old_q, 0.0
                 else:
                     goal = _clamp(wanted[i], joint.lower, joint.upper)
@@ -588,7 +910,27 @@ class DOEmbodimentAdapter:
                 commands.append(MotorCommand(
                     joint.name, round(angle, 4), round(velocity, 4), round(torque, 3)))
             output[robot] = commands
+            # Dead-reckon the mobile base from what was actually commanded.
+            forward, turn = walk_speed, 0.0
+            if wheels:
+                vl, vr = (self.velocities[robot][k] * self.WHEEL_RADIUS_M for k in (0, 1))
+                forward, turn = (vl + vr) / 2, (vr - vl) / self.TRACK_WIDTH_M
+            pose = self.pose[robot]
+            pose[2] += turn * dt
+            pose[0] += forward * math.cos(pose[2]) * dt
+            pose[1] += forward * math.sin(pose[2]) * dt
         return output
+
+    def scene(self, robot: str) -> dict:
+        """Task and safety state that travels with each UDP datagram."""
+        data = {"flags": list(self.flags[robot]), "pose": [round(v, 3) for v in self.pose[robot]],
+                "yaw_offset": round(self.yaw_offset[robot], 3)}
+        if robot == "arm_6dof":
+            data.update(stage=self.stage, gripper=self.gripper, box=list(self.box),
+                        pick=list(self.pick_point), place=list(self.place_point))
+        else:
+            data["box_xy"] = list(self.box_xy)
+        return data
 
 
 # ---------------------------------------------------------------------------
@@ -640,11 +982,14 @@ class DOHardwareTransport:
         return crc
 
     def encode_udp(self, robot: str, commands: List[MotorCommand],
-                   estop: bool) -> bytes:
-        return json.dumps({
+                   estop: bool, scene: Optional[dict] = None) -> bytes:
+        packet = {
             "v": 1, "seq": self.sequence, "robot": robot, "estop": estop,
             "ttl_ms": self.TTL_MS, "motors": [asdict(c) for c in commands],
-        }, separators=(",", ":"), allow_nan=False).encode()
+        }
+        if scene is not None:
+            packet["scene"] = scene
+        return json.dumps(packet, separators=(",", ":"), allow_nan=False).encode()
 
     def encode_serial(self, robot: str, commands: List[MotorCommand],
                       estop: bool) -> bytes:
@@ -657,10 +1002,12 @@ class DOHardwareTransport:
         return b"$" + body + b"*" + f"{self.crc16(body):04X}".encode() + b"\n"
 
     def send(self, packets: Dict[str, List[MotorCommand]],
-             estop: bool = False) -> None:
+             estop: bool = False,
+             scenes: Optional[Dict[str, dict]] = None) -> None:
         self.sequence += 1
         for robot, commands in packets.items():
-            datagram = self.encode_udp(robot, commands, estop)
+            datagram = self.encode_udp(robot, commands, estop,
+                                       (scenes or {}).get(robot))
             frame = self.encode_serial(robot, commands, estop)
             if self.dry_run or not self._socket:
                 continue
@@ -692,7 +1039,7 @@ class DOHardwareTransport:
 
 class DODashboard:
     """Flicker-free ANSI dashboard; plain 1 Hz status lines when not a TTY."""
-    HEIGHT = 20
+    HEIGHT = 21
 
     def __init__(self) -> None:
         self.tty = sys.stdout.isatty()
@@ -712,11 +1059,14 @@ class DODashboard:
         p, a, tx = engine.perception, engine.action, engine.transport
         mode = "DRY-RUN" if tx.dry_run else "LIVE"
         estop = "  ** E-STOP **" if engine.estopped else ""
+        adapter = engine.adapter
+        flags = " ".join(f"{r[:3]}:{f}" for r, fs in adapter.flags.items() for f in fs)
         if not self.tty:
             if time.monotonic() - self._last_plain >= 1.0:
                 self._last_plain = time.monotonic()
                 print(f"[{mode}] skill={a.skill} via={a.source} target={p.target} "
-                      f"seen={p.kind} seq={tx.sequence}{estop}", flush=True)
+                      f"seen={p.kind} seq={tx.sequence} stage={adapter.stage or '-'} "
+                      f"{flags}{estop}", flush=True)
             return
         lines = [
             f"DO Engine {__version__} [{mode}] {engine.measured_hz:4.1f} Hz{estop}",
@@ -729,6 +1079,8 @@ class DODashboard:
             f"link   : seq={tx.sequence} sent={tx.sent} errors={tx.errors} "
             f"{engine.fault or engine.brain.last_error or tx.last_error}",
         ]
+        lines.append(f"safety : {flags or 'clear'}  arm: {adapter.stage or '-'} "
+                     f"gripper={adapter.gripper}")
         cells = []
         for robot, commands in engine.last_packets.items():
             for c in commands:
@@ -757,7 +1109,8 @@ class DOEngine:
                  rate_hz: float = 20.0,
                  vision: Optional[DOVisionPerception] = None,
                  brain: Optional[DOCognitiveVLA] = None,
-                 transport: Optional[DOHardwareTransport] = None) -> None:
+                 transport: Optional[DOHardwareTransport] = None,
+                 guard: Optional[DOObstacleGuard] = None) -> None:
         if not 10.0 <= rate_hz <= 200.0:
             raise ValueError("rate_hz must be between 10 and 200")
         self.rate_hz = rate_hz
@@ -766,6 +1119,9 @@ class DOEngine:
         self.adapter = DOEmbodimentAdapter(robots)
         # An explicit transport keeps its own dry_run setting.
         self.transport = transport or DOHardwareTransport(dry_run=dry_run)
+        self.guard = guard or DOObstacleGuard()
+        self.events: deque = deque(maxlen=50)   # safety / task signal log
+        self._active_flags: set = set()
         self.goal = ""
         self.action = Action()
         self.perception = Perception()
@@ -797,9 +1153,22 @@ class DOEngine:
         with self._lock:
             if generation != self._generation or self.estopped:
                 return  # a newer goal or E-stop supersedes this plan
+            self.adapter.new_task()
             self.action = action
             self._action_started = time.monotonic()
             self.planning = False
+
+    def reset_scene(self) -> None:
+        with self._lock:
+            self.adapter.reset_scene()
+            self.guard.restart()
+
+    def _log_flags(self) -> None:
+        active = {(r, f) for r, fs in self.adapter.flags.items() for f in fs}
+        for robot, flag in sorted(active - self._active_flags):
+            self.events.append((time.time(), robot, flag))
+            _LOG.info("%s %s", robot, flag)
+        self._active_flags = active
 
     def set_goal(self, goal: str, block: bool = False) -> None:
         """Plan a new goal. The previous motion stops while planning."""
@@ -849,12 +1218,16 @@ class DOEngine:
             if self.estopped:
                 for velocities in self.adapter.velocities.values():
                     velocities[:] = [0.0] * len(velocities)
-            packets = self.adapter.step(self.action, self.perception, elapsed, dt)
+            packets = self.adapter.step(self.action, self.perception, elapsed, dt,
+                                        self.guard)
+            self._log_flags()
             if self.estopped:
                 packets = {r: [replace(c, velocity_rad_s=0.0, torque_nm=0.0)
                                for c in cmds] for r, cmds in packets.items()}
             self.last_packets = packets
-            self.transport.send(packets, self.estopped)
+            self.transport.send(packets, self.estopped,
+                                {r: dict(self.adapter.scene(r), obstacles=self.guard.world_view(
+                                    r, self.adapter.pose[r])) for r in packets})
             return packets
 
     def run(self, duration_s: Optional[float] = None,
@@ -924,20 +1297,38 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--udp-port", type=int, default=9090)
     parser.add_argument("--serial-port", help="e.g. /dev/ttyUSB0 or COM3")
     parser.add_argument("--baud", type=int, default=921600)
+    parser.add_argument("--demo", action="store_true",
+                        help="looping warehouse demo, sent to the local visualizer only")
+    parser.add_argument("--simulate-obstacle", action="store_true",
+                        help="moving virtual obstacle (dry-run or --demo)")
+    parser.add_argument("--obstacle-at", nargs=2, type=float, metavar=("X", "Y"),
+                        help="static virtual obstacle (dry-run or --demo)")
     args = parser.parse_args(argv)
+    if args.demo:
+        if args.live or args.serial_port or args.udp_host != "127.0.0.1":
+            parser.error("--demo only talks to 127.0.0.1; drop --live, "
+                         "--serial-port and --udp-host")
+        args.simulate_obstacle = args.no_camera = True
+        args.goal = args.goal or "pick and place"
+    if args.live and (args.simulate_obstacle or args.obstacle_at):
+        parser.error("virtual obstacles cannot drive live hardware")
     if args.live and args.simulate_target:
         parser.error("--simulate-target cannot drive live hardware")
     if args.live and not args.assume_home and set(args.robots) - {"wheeled_rover"}:
         parser.error("--live has no encoder feedback: move jointed robots to home "
                      "and pass --assume-home, or use the SDK with sync_state()")
 
+    guard = DOObstacleGuard(simulate=args.simulate_obstacle)
+    if args.obstacle_at:
+        guard.add_static(*args.obstacle_at)
     engine = DOEngine(
+        guard=guard,
         robots=args.robots,
         vision=DOVisionPerception(args.camera, simulate=args.simulate_target,
                                   enable_camera=not args.no_camera),
         brain=DOCognitiveVLA(offline=args.offline),
         transport=DOHardwareTransport(
-            not args.live, args.udp_host, args.udp_port, args.serial_port, args.baud),
+            not (args.live or args.demo), args.udp_host, args.udp_port, args.serial_port, args.baud),
     )
     stop = threading.Event()
     try:
@@ -945,6 +1336,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         dashboard = DODashboard()
         if args.goal:
             engine.set_goal(args.goal)
+
+        def loop_demo() -> None:        # restart the cycle after it finishes
+            while not stop.wait(28.0):
+                if not engine.estopped and engine.goal and not engine.brain.is_stop(engine.goal):
+                    engine.reset_scene()
+                    engine.set_goal(engine.goal)
+
+        if args.demo:
+            threading.Thread(target=loop_demo, daemon=True).start()
 
         def read_commands() -> None:
             for line in sys.stdin:
