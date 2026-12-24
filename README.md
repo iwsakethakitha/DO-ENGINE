@@ -1,14 +1,6 @@
-# DO Engine — Universal Robotics Control Brain
+# DO Engine
 
-A pure-Python, cross-embodiment Vision-Language-Action (VLA) control engine. DO enables robotics manufacturers and warehouse operators to control **6-DoF robotic arms, mobile rovers, and humanoids** using natural language and monocular 3D vision through a single unified SDK.
-
-## The Problem & Market Opportunity
-Over 2,300+ companies worldwide manufacture robot hardware (arms, AMRs, humanoids), yet most lack the AI software team to build a universal, safe control brain. Currently, warehouses must program each robot type separately. **DO acts as the "Android for Robotics"**—providing a hardware-agnostic brain with built-in industrial safety (CRC-16 Serial, UDP Watchdog TTL, Software E-Stop).
-
-## Business Model (Open-Core)
-- **DO Core SDK (Apache-2.0 Open-Source):** Free for developers and hardware manufacturers to integrate and test (`from do_engine import DOEngine`).
-- **DO Enterprise Cloud (Commercial SaaS):** Monthly per-robot subscription for warehouse fleet orchestration, LiDAR/depth obstacle avoidance, and multi-robot swarm learning.
-
+A pure-Python, single-file, cross-embodiment robot control engine. Type a goal, and DO turns it into limited motor commands for a humanoid, a 6-DoF arm and a differential-drive rover.
 
 ```
 camera -> DOVisionPerception -> DOCognitiveVLA -> DOEmbodimentAdapter -> DOHardwareTransport
@@ -83,6 +75,8 @@ with engine:
 | follow | walks if target is ahead | tracks with standoff | turns and keeps 1 m |
 | balance | static crouch | holds home | stays still |
 | stop | holds pose | holds pose | ramps wheels to zero |
+| pick_and_place | approaches & signals load | 4-stage warehouse box sorting | drives & halts at standoff |
+
 
 Motions expire after their duration (5 s by default, at most 30 s).
 
@@ -117,20 +111,12 @@ DO is **not** a certified safety system.
 - Fit a hardware E-stop. The `estop` command is software only.
 - Firmware **must** stop the motors when no valid packet arrives within `ttl_ms`, and must enforce its own position, velocity and torque limits.
 - The humanoid motions have **no balance feedback**. Run them only on a supported or tethered robot.
-- There is no collision or obstacle avoidance. The arm standoff limits the reach target, not every point on the path.
+- - **Real-Time Obstacle Avoidance (`DOObstacleGuard`):** Dynamically detects obstacles within `0.60m`, steering rovers/humanoids around hazards or clamping arm velocity safely.
+
 - Replace the joint limits, link lengths, zero offsets and sign conventions in `MODELS` and `DOEmbodimentAdapter` with your robot's values. The defaults are generic and not a calibrated UR5 or Kuka model.
 - Monocular depth assumes a 15 cm face width, so it is approximate. A face in a photo or on a screen also counts.
 - With `GROQ_API_KEY` set, your goal text and target coordinates are sent to Groq. Camera images are not.
-### Visual Simulator (3-Robot Live Preview)
-
-No external libraries (`pygame` or `matplotlib`) are required—`visualizer.py` uses Python's built-in `tkinter` UI to render the humanoid, 6-DoF arm, and rover in real time via UDP (`127.0.0.1:9090`).
-
-1. Open a terminal and start the visual simulator:
-   ```bash
-   python visualizer.py 
-   
-   python do_engine.py --live --assume-home --simulate-target --goal "dance"
 
 ## Before production use
 
-Test against your simulator or a bench rig, add encoder feedback in the loop, and authenticate or isolate the UDP network. Python is not real-time, so keep servo loops on the robot controller.
+Test against your simulator or a bench rig, add encoder feedback in the loop, and authenticate or isolate the UDP network. Python is not real-time, so keep servo loops on the robot controller. Add a license file before publishing.
